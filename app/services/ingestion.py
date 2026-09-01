@@ -13,12 +13,14 @@ from app.services.relevance import is_relevant
 logger = logging.getLogger(__name__)
 
 
+# Download the raw HTML for one article URL.
 def fetch_article_page(url: str) -> str:
     response = httpx.get(url, follow_redirects=True, timeout=20.0)
     response.raise_for_status()
     return response.text
 
 
+# Turn feedparser's struct_time into an aware UTC datetime.
 def parse_published(entry: dict) -> datetime | None:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed is None:
@@ -26,6 +28,7 @@ def parse_published(entry: dict) -> datetime | None:
     return datetime(*parsed[:6], tzinfo=UTC)
 
 
+# Pull the Atom feed, filter titles, upsert documents by URL.
 def fetch_source(session: Session, source: Source) -> dict[str, int]:
     if source.type != "atom":
         raise ValueError(f"Unsupported source type: {source.type}")

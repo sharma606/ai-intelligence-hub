@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
 
+# A feed we poll. type is "atom" for now; fetch_source rejects anything else.
 class Source(Base):
     __tablename__ = "sources"
 
@@ -16,8 +17,10 @@ class Source(Base):
     documents: Mapped[list["Document"]] = relationship(back_populates="source")
 
 
+# One article. Postgres is the source of truth for metadata, body, and analysis.
 class Document(Base):
     __tablename__ = "documents"
+    # Same URL ingested twice should update this row, not create a second one.
     __table_args__ = (UniqueConstraint("url", name="uq_documents_url"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -39,3 +42,26 @@ class Document(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
     source: Mapped[Source] = relationship(back_populates="documents")
+
+
+# One row for now: this is a personal feed, not a multi-tenant app.
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    preferences: Mapped[list["Preference"]] = relationship(back_populates="user")
+
+
+# kind is "ticker" (NVDA) or "keyword" (gpu). Used to rank the feed.
+class Preference(Base):
+    __tablename__ = "preferences"
+    __table_args__ = (UniqueConstraint("user_id", "kind", "value", name="uq_preferences_user_kind_value"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(50), nullable=False)
+    value: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    user: Mapped[User] = relationship(back_populates="preferences")

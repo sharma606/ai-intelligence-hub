@@ -6,10 +6,12 @@ from google.genai import types
 from app.schemas import AnalysisResult
 
 
+# Callers in main.py turn this into an HTTP 502.
 class AnalysisError(Exception):
     pass
 
 
+# Call Gemini and return a structured AnalysisResult. No DB or cache here.
 def analyze_text(article_text: str) -> AnalysisResult:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:

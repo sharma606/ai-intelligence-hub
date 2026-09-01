@@ -61,11 +61,20 @@ AI_KEYWORDS = {
 }
 
 
+# Word boundaries so "Sailing" does not match "ai". IGNORECASE so NVDA
+# in a title matches a ticker stored as NVDA.
+def contains_term(text: str, term: str) -> bool:
+    pattern = rf"(?<!\w){re.escape(term)}(?!\w)"
+    return re.search(pattern, text, flags=re.IGNORECASE) is not None
+
+
+# Same matcher as contains_term. Kept so the rest of ingestion can stay named.
 def _contains_keyword(text: str, keyword: str) -> bool:
-    pattern = rf"(?<!\w){re.escape(keyword)}(?!\w)"
-    return re.search(pattern, text) is not None
+    return contains_term(text, keyword)
 
 
+# Keep recent titles that mention an AI-ish keyword. No date in the feed:
+# keep it. Recency is best-effort, not a hard schema.
 def is_relevant(
     title: str,
     published_at: datetime | None,
@@ -73,7 +82,6 @@ def is_relevant(
     now: datetime | None = None,
     max_age_days: int = 30,
 ) -> bool:
-    """Apply the project's lightweight title and recency filter."""
     title_text = title.casefold()
     has_ai_keyword = any(_contains_keyword(title_text, keyword) for keyword in AI_KEYWORDS)
     if not has_ai_keyword:

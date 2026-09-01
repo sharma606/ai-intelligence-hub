@@ -6,15 +6,16 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.database import Base
-from app.main import analyze_document, fetch_document_content
-from app.models import Document, Source
+from app.main import analyze_document, create_preference, fetch_document_content, list_feed
+from app.models import Document, Preference, Source, User
+from app.schemas import AnalysisResult, PreferenceCreate
 from app.services import ingestion
 from app.services.ingestion import fetch_source, parse_published
 from app.services.cache import AnalysisCache, analysis_cache_key
 from app.services.relevance import is_relevant
-from app.schemas import AnalysisResult
 
 
+# In-memory stand-in so cache tests do not need a real Redis.
 class FakeRedis:
     def __init__(self):
         self.data: dict[str, str] = {}
@@ -23,11 +24,13 @@ class FakeRedis:
     def get(self, key: str) -> str | None:
         return self.data.get(key)
 
+    # ex is the TTL in seconds, same kwarg real Redis uses.
     def set(self, name: str, value: str, ex: int | None = None) -> None:
         self.data[name] = value
         self.ttls[name] = ex
 
 
+# Must mention an AI-ish word. Holiday posts should not get stored.
 def test_relevance_requires_ai_keyword():
     assert is_relevant("AI model release", None)
     assert is_relevant("New GPU inference platform", None)
@@ -35,16 +38,19 @@ def test_relevance_requires_ai_keyword():
     assert not is_relevant("Company holiday schedule", None)
 
 
+# "Sailing" contains "ai" as letters, not as a word.
 def test_relevance_does_not_match_ai_inside_another_word():
     assert not is_relevant("Sailing schedule", None)
 
 
+# Older than 30 days is dropped even if the title is on-topic.
 def test_relevance_rejects_old_documents():
     now = datetime(2026, 8, 16, tzinfo=UTC)
     old_date = datetime(2026, 7, 1, tzinfo=UTC)
     assert not is_relevant("New AI model", old_date, now=now)
 
 
+# feedparser times are naive struct_time; we store them as UTC.
 def test_parse_published_returns_utc_datetime():
     entry = {"published_parsed": struct_time((2026, 8, 14, 0, 0, 0, 0, 0, 0))}
     result = parse_published(entry)
@@ -52,6 +58,7 @@ def test_parse_published_returns_utc_datetime():
     assert result.tzinfo == UTC
 
 
+# HTTP is mocked; we only care that the helper returns response.text.
 def test_fetch_article_page_returns_html(monkeypatch):
     class MockResponse:
         text = "<html><article>Hello</article></html>"
@@ -63,6 +70,7 @@ def test_fetch_article_page_returns_html(monkeypatch):
     assert ingestion.fetch_article_page("https://example.com/article") == "<html><article>Hello</article></html>"
 
 
+# Same link in a later feed should update the title, not insert row 2.
 def test_repeated_ingestion_updates_by_url_without_duplicates(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -94,6 +102,7 @@ def test_repeated_ingestion_updates_by_url_without_duplicates(monkeypatch):
         assert documents[0].title == "AI updated title"
 
 
+# fetch-content should persist both the raw HTML and the extracted text.
 def test_article_html_is_stored_on_document(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -116,6 +125,7 @@ def test_article_html_is_stored_on_document(monkeypatch):
         assert result.article_text == "Page"
 
 
+# Postgres should get the analysis even when Redis is disabled.
 def test_analysis_is_saved_on_document(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -150,6 +160,7 @@ def test_analysis_is_saved_on_document(monkeypatch):
         assert result.analyzed_at is not None
 
 
+# Shared fixture row for the cache tests below.
 def _analysis_document(session: Session) -> Document:
     source = Source(id=1, name="Test feed", type="atom", base_url="https://example.com/feed.xml")
     document = Document(
@@ -164,6 +175,7 @@ def _analysis_document(session: Session) -> Document:
     return document
 
 
+# First analyze should hit Gemini (mocked) and write Redis with a 24h TTL.
 def test_analysis_cache_miss_calls_llm_and_stores_result(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -194,6 +206,7 @@ def test_analysis_cache_miss_calls_llm_and_stores_result(monkeypatch):
         assert fake_redis.ttls[cache_key] == 86400
 
 
+# Second analyze should reuse Redis and not call Gemini again.
 def test_analysis_cache_hit_skips_llm(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -223,6 +236,7 @@ def test_analysis_cache_hit_skips_llm(monkeypatch):
         assert result.importance == 5
 
 
+# Key includes a hash of article_text, so a better extract must re-analyze.
 def test_analysis_cache_misses_when_article_text_changes(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -249,3 +263,59 @@ def test_analysis_cache_misses_when_article_text_changes(monkeypatch):
 
         assert calls == ["Article text", "Updated article text"]
         assert result.summary == "Summary for Updated article text"
+
+
+# NVDA in the title should outrank a generic AI article with the same date.
+def test_feed_ranks_ticker_match_above_unrelated_article():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    now = datetime(2026, 8, 28, tzinfo=UTC)
+
+    with Session(engine) as session:
+        user = User(name="akshay")
+        source = Source(id=1, name="Test feed", type="atom", base_url="https://example.com/feed.xml")
+        session.add_all([user, source])
+        session.commit()
+        session.add(Preference(user_id=user.id, kind="ticker", value="NVDA"))
+        session.add_all(
+            [
+                Document(
+                    source_id=1,
+                    title="NVDA reports record data center revenue",
+                    url="https://example.com/nvda",
+                    published_at=now,
+                    document_type="article",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                Document(
+                    source_id=1,
+                    title="New AI model release",
+                    url="https://example.com/model",
+                    published_at=now,
+                    document_type="article",
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ]
+        )
+        session.commit()
+
+        feed = list_feed(limit=20, offset=0, session=session)
+
+        assert feed[0].title.startswith("NVDA")
+        assert "ticker:NVDA" in feed[0].matched
+        assert feed[0].score > feed[1].score
+
+
+# Tickers are stored uppercase so nvda and NVDA are the same preference.
+def test_create_preference_normalizes_ticker():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+
+    with Session(engine) as session:
+        session.add(User(name="akshay"))
+        session.commit()
+        result = create_preference(PreferenceCreate(kind="ticker", value="nvda"), session)
+        assert result.kind == "ticker"
+        assert result.value == "NVDA"

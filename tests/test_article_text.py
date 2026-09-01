@@ -1,11 +1,15 @@
 from app.services.article_text import extract_article_text
 
 
+# Nav text sits in <body> but outside <article>, so it should be dropped
+# once we have an article. Script contents should never be kept.
 def test_extract_prefers_article_and_skips_scripts():
     html = "<body>Navigation<script>ignore()</script><article>Hello <b>world</b></article></body>"
     assert extract_article_text(html) == "Hello world"
 
 
+# Hugging Face layout we hit in prod: a sidebar model card uses <article>,
+# and the real post is a div.blog-content.
 def test_extract_prefers_blog_content_over_sidebar_cards():
     html = """
     <body>
@@ -20,11 +24,13 @@ def test_extract_prefers_blog_content_over_sidebar_cards():
     assert "Home" not in text
 
 
+# <img> has no </img>. If we leave it on the stack, "world" can get lost.
 def test_extract_keeps_text_after_void_tags():
     html = '<body><article>Hello <img src="x.jpg"> world</article></body>'
     assert extract_article_text(html) == "Hello world"
 
 
+# Pages without <article> or blog-content should still return something.
 def test_extract_falls_back_to_body_when_there_is_no_article():
     html = "<body><p>Just a page</p></body>"
     assert extract_article_text(html) == "Just a page"
